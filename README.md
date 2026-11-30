@@ -9,6 +9,10 @@ A catalogue of design and integration patterns applied to Mule 4, one series at 
 
 Everything runs in one Mule application and needs no external systems: ERPs, databases and payment providers are simulated with synthetic data, so it runs anywhere.
 
+## Documentation
+
+- [Architecture](docs/architecture.md): context, main flow, module map and CI.
+
 ## Run
 
 Requirements: Java 17, Maven 3.9+, Mule runtime 4.9 (Anypoint Studio or a standalone runtime).
