@@ -45,6 +45,7 @@ Top-level source/documentation directories: `docs`, `src`.
 - `src/main/mule/eip/<pattern>/`: one folder per EIP pattern, holding its flows and its own global elements (object stores); `src/test/munit/eip/<pattern>-test-suite.xml` is its suite.
 - `src/main/mule/<series>/`, `src/test/munit/<series>/`, `docs/contracts/<series>/`: flows, MUnit suites and contracts of one series (`solid`, `eip`).
 - [README.md](README.md).
+- [docs/architecture.md](docs/architecture.md): keep it in step with a change of structure or CI.
 - [mule-artifact.json](mule-artifact.json).
 - [pom.xml](pom.xml).
 
