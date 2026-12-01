@@ -77,15 +77,27 @@
 		https://docs.mulesoft.com/runtime-manager/developing-applications-for-cloudhub). There, use SFTP, an object storage
 		service or a shared server; this example uses the local disk only to run with no external system.
 
+		WHAT COUNTS AS INVALID is what sf-check-billing-file checks. The DataWeave CSV reader is lenient: text after
+		a closing quote is dropped with a warning and the row can still pass (observed), so a real contract needs a
+		stricter check of the raw file. A failure of the check itself is a processing failure (the file stays).
+
 		DIRECTORIES (eip.fileTransfer.* in app.yaml). The inbox must exist when the application starts: the source
 		fails to start when it does not ("Path '...' doesn't exist"), so its default is the operating system's
 		temporary directory, which always exists, and the file name prefix mulesoft-patterns-billing- keeps the
-		consumer to this example's files. processed and error default to folders under the same temporary directory
+		consumer to this example's files. The matcher takes regular files only and excludes directories and symbolic
+		links (regularFiles="REQUIRE", directories="EXCLUDE", symLinks="EXCLUDE", each REQUIRE, INCLUDE or EXCLUDE,
+		INCLUDE by default: https://docs.mulesoft.com/file-connector/latest/file-documentation). symLinks is needed:
+		File connector 1.5.7 reports a link to a file as a regular file too (observed). It judges the entry when it
+		lists the directory, so it covers neither hard links nor a file replaced by a link after the listing.
+		processed and error default to folders under the same temporary directory
 		and are created on the first move. On a machine whose temporary directory is shared, none of the three is
 		private: another user can put a file with that name in the inbox, can create the processed or error folder
 		(or a link in its place) before the application does and so receive or redirect the archived files, and the
-		files may be readable by others. Outside a demo, point all three at directories only the application can
-		access.
+		files may be readable by others. A shared temporary directory with the sticky bit (/tmp on Linux) adds two
+		consequences for the inbox: another user's regular file (or a hard link, where the system allows it) with a
+		matching name is read like the application's own, so its rows are recorded; and a file the application
+		cannot move or delete, because another user owns it, is read again on every poll for as long as the
+		application runs. Outside a demo, point all three at directories only the application can access.
 	-->
 	<file:config name="eip-ft-file-config" doc:name="Billing File Config">
 		<file:connection workingDir="${java.io.tmpdir}" />
@@ -102,6 +114,9 @@
 		<choice doc:name="Validate Export Request">
 			<when expression="#[(not (payload is Object)) or (not (payload.exportId is String)) or (not ((payload.exportId default '') matches /[A-Za-z0-9][A-Za-z0-9-]{0,39}/)) or (not (payload.orders is Array)) or isEmpty(payload.orders) or (not isEmpty((payload.orders default []) filter (not ($ is Object))))]">
 				<raise-error doc:name="Raise BAD_REQUEST Error - Invalid export" type="APP:BAD_REQUEST" description="exportId (letters, digits and hyphens, up to 40) and a non-empty orders array are required" />
+			</when>
+			<when expression="#[not isEmpty(flatten(payload.orders map (order) -> [order.orderId, order.customerId, order.amount, order.currency]) filter (($ is Object) or ($ is Array)))]">
+				<raise-error doc:name="Raise BAD_REQUEST Error - Nested order field" type="APP:BAD_REQUEST" description="orderId, customerId, amount and currency must be single values, not objects or arrays" />
 			</when>
 		</choice>
 		<set-variable doc:name="SET vExportId" variableName="vExportId" value="#[payload.exportId]" />
@@ -175,7 +190,7 @@ payload.orders map (order) -> {
 			<scheduling-strategy>
 				<fixed-frequency frequency="${eip.fileTransfer.pollFrequencyMillis}" timeUnit="MILLISECONDS" />
 			</scheduling-strategy>
-			<file:matcher filenamePattern="mulesoft-patterns-billing-*.csv" />
+			<file:matcher filenamePattern="mulesoft-patterns-billing-*.csv" regularFiles="REQUIRE" directories="EXCLUDE" symLinks="EXCLUDE" />
 		</file:listener>
 		<set-variable doc:name="SET vFileName" variableName="vFileName" value="#[attributes.fileName]" />
 		<set-variable doc:name="SET vArchiveName" variableName="vArchiveName" value="#[(attributes.fileName replace /\.csv$/ with '') ++ '.' ++ uuid() ++ '.csv']" />
@@ -215,10 +230,9 @@ attributes.fileName ++ "@" ++ (attributes.lastModifiedTime as String) ++ ":" ++ 
 	</flow>
 
 	<sub-flow name="sf-check-billing-file" doc:description="Parses the file content in vContent as CSV and sets vRows with the typed rows, and vViolations with what makes the file invalid (empty when it is valid).">
-		<try doc:name="Try Check Billing Csv">
-			<ee:transform doc:name="List File Violations">
-				<ee:variables>
-					<ee:set-variable variableName="vViolations"><![CDATA[%dw 2.0
+		<ee:transform doc:name="List File Violations">
+			<ee:variables>
+				<ee:set-variable variableName="vViolations"><![CDATA[%dw 2.0
 output application/java
 var header = "orderId,customerId,amount,currency"
 var lines = (vars.vContent splitBy /\r?\n/) filter (not isBlank($))
@@ -238,14 +252,8 @@ if (isEmpty(lines)) ["the file is empty"]
 else if (lines[0] != header) ["the header must be $(header)"]
 else if (isEmpty(rows)) ["the file has no rows"]
 else flatten(rows map (row, index) -> rowViolations(row, index + 2))]]></ee:set-variable>
-				</ee:variables>
-			</ee:transform>
-			<error-handler>
-				<on-error-continue doc:name="On Error Continue (not readable as CSV)" type="MULE:EXPRESSION" logException="false">
-					<set-variable doc:name="SET vViolations" variableName="vViolations" value="#[output application/java --- ['the file is not readable CSV']]" />
-				</on-error-continue>
-			</error-handler>
-		</try>
+			</ee:variables>
+		</ee:transform>
 		<choice doc:name="Check File Valid">
 			<when expression="#[isEmpty(vars.vViolations)]">
 				<ee:transform doc:name="Build Typed Rows">

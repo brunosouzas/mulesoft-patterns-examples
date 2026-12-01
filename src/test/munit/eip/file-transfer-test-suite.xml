@@ -59,7 +59,7 @@
 		</choice>
 	</sub-flow>
 
-	<sub-flow name="sf-ft-test-create-inbox">
+	<sub-flow name="sf-ft-test-create-inbox" doc:description="Creates the test inbox if it does not exist.">
 		<try doc:name="Try Create Inbox">
 			<file:create-directory doc:name="Create Inbox" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.inboxDirectory}" />
 			<error-handler>
@@ -68,7 +68,7 @@
 		</try>
 	</sub-flow>
 
-	<sub-flow name="sf-ft-test-create-processed">
+	<sub-flow name="sf-ft-test-create-processed" doc:description="Creates the test processed directory if it does not exist.">
 		<try doc:name="Try Create Processed">
 			<file:create-directory doc:name="Create Processed" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.processedDirectory}" />
 			<error-handler>
@@ -77,7 +77,7 @@
 		</try>
 	</sub-flow>
 
-	<sub-flow name="sf-ft-test-create-error">
+	<sub-flow name="sf-ft-test-create-error" doc:description="Creates the test error directory if it does not exist.">
 		<try doc:name="Try Create Error Directory">
 			<file:create-directory doc:name="Create Error Directory" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.errorDirectory}" />
 			<error-handler>
@@ -87,7 +87,7 @@
 	</sub-flow>
 
 	<sub-flow name="sf-ft-test-snapshot" doc:description="Reads the three directories (names and contents) and the two GET endpoints into variables.">
-		<file:list doc:name="List Inbox" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.inboxDirectory}" target="vInbox" targetValue="#[output application/java --- payload map { name: $.attributes.fileName, content: $.payload.^raw as String }]" />
+		<file:list doc:name="List Inbox" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.inboxDirectory}" target="vInbox" targetValue="#[output application/java --- (payload filter (not $.attributes.directory)) map { name: $.attributes.fileName, content: $.payload.^raw as String }]" />
 		<file:list doc:name="List Processed" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.processedDirectory}" target="vProcessed" targetValue="#[output application/java --- payload map { name: $.attributes.fileName, content: $.payload.^raw as String }]" />
 		<file:list doc:name="List Error" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.errorDirectory}" target="vError" targetValue="#[output application/java --- payload map { name: $.attributes.fileName, content: $.payload.^raw as String }]" />
 		<http:request doc:name="GET imports" config-ref="eip-self-http-request-config" method="GET" path="/eip/billing/imports" target="vImports" />
@@ -335,7 +335,7 @@
 			<munit-tools:assert-that doc:name="Empty" expression="#[vars.vReasons.EMPTY]" is="#[MunitTools::equalTo('the file is empty')]" />
 			<munit-tools:assert-that doc:name="No rows" expression="#[vars.vReasons.NOROWS]" is="#[MunitTools::equalTo('the file has no rows')]" />
 			<munit-tools:assert-that doc:name="Short row" expression="#[vars.vReasons.SHORT]" is="#[MunitTools::equalTo('line 2: 4 columns are required')]" />
-			<munit-tools:assert-that doc:name="Unterminated quote has a reason" expression="#[isEmpty(vars.vReasons.QUOTE)]" is="#[MunitTools::equalTo(false)]" />
+			<munit-tools:assert-that doc:name="Unterminated quote" expression="#[vars.vReasons.QUOTE]" is="#[MunitTools::equalTo('line 2: 4 columns are required')]" />
 			<munit-tools:assert-that doc:name="Nothing imported" expression="#[sizeOf(vars.vImports)]" is="#[MunitTools::equalTo(0)]" />
 			<munit-tools:assert-that doc:name="Inbox empty" expression="#[sizeOf(vars.vInbox)]" is="#[MunitTools::equalTo(0)]" />
 		</munit:validation>
@@ -496,6 +496,83 @@
 			<munit-tools:assert-that doc:name="One winner" expression="#[vars.vSame orderBy $]" is="#[MunitTools::equalTo([202, 409, 409, 409, 409, 409, 409, 409])]" />
 			<munit-tools:assert-that doc:name="Nine files, no temporary file" expression="#[sizeOf(vars.vInbox.name filter ($ endsWith '.csv'))]" is="#[MunitTools::equalTo(9)]" />
 			<munit-tools:assert-that doc:name="Nothing else" expression="#[sizeOf(vars.vInbox)]" is="#[MunitTools::equalTo(9)]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="ft-symbolic-link-and-directory-with-a-matching-name-are-not-read" description="File transfer: a symbolic link with a matching name that points to a valid file outside the inbox, and a directory with a matching name, are neither imported nor moved, while a regular file put there afterwards is imported">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="billing-export-orders" />
+			<munit:enable-flow-source value="billing-import-export-file" />
+			<munit:enable-flow-source value="billing-get-imported-rows" />
+			<munit:enable-flow-source value="billing-get-rejected-files" />
+		</munit:enable-flow-sources>
+		<munit:execution>
+			<file:write doc:name="Write Link Target Outside The Inbox" config-ref="eip-ft-file-config" path="#[output application/java --- p('eip.fileTransfer.inboxDirectory') ++ '/../mulesoft-patterns-billing-link-target.txt']">
+				<file:content><![CDATA[#["orderId,customerId,amount,currency\nORD-FT-LINKED,C-1,10,BRL\n"]]]></file:content>
+			</file:write>
+			<file:create-directory doc:name="Create Directory With Matching Name" config-ref="eip-ft-file-config" directoryPath="#[output application/java --- p('eip.fileTransfer.inboxDirectory') ++ '/mulesoft-patterns-billing-DIR.csv']" />
+			<set-variable doc:name="SET vLink" variableName="vLink" value="#[%dw 2.0
+output application/java
+import java!com::brunosouzas::examples::test::SymbolicLinks
+var inbox = p('eip.fileTransfer.inboxDirectory')
+---
+SymbolicLinks::create(inbox ++ '/mulesoft-patterns-billing-LINK.csv', inbox ++ '/../mulesoft-patterns-billing-link-target.txt')]" />
+			<foreach doc:name="For Each Regular Export" collection="#[output application/java --- ['ONE', 'TWO']]">
+				<set-variable doc:name="SET vExpected" variableName="vExpected" value="#[vars.counter]" />
+				<http:request doc:name="POST regular export" config-ref="eip-self-http-request-config" method="POST" path="/eip/billing/exports">
+					<http:body><![CDATA[#[output application/json --- { exportId: 'EXP-REG-' ++ payload, orders: [ { orderId: 'ORD-FT-' ++ payload, customerId: 'C-1', amount: 10, currency: 'BRL' } ] }]]]></http:body>
+				</http:request>
+				<until-successful doc:name="Wait For Regular File" maxRetries="60" millisBetweenRetries="200">
+					<file:list doc:name="List Processed" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.processedDirectory}" target="vWaiting" />
+					<choice doc:name="Check Regular File Moved">
+						<when expression="#[sizeOf(vars.vWaiting) != vars.vExpected]">
+							<raise-error doc:name="Raise NOT_YET Error - Not moved" type="TEST:NOT_YET" description="Not yet" />
+						</when>
+					</choice>
+				</until-successful>
+			</foreach>
+			<file:list doc:name="List Inbox Names" config-ref="eip-ft-file-config" directoryPath="${eip.fileTransfer.inboxDirectory}" target="vLeft" targetValue="#[output application/java --- payload map $.attributes.fileName]" />
+			<http:request doc:name="GET imports" config-ref="eip-self-http-request-config" method="GET" path="/eip/billing/imports" target="vImports" />
+			<http:request doc:name="GET rejected files" config-ref="eip-self-http-request-config" method="GET" path="/eip/billing/rejected-files" target="vRejected" />
+			<file:delete doc:name="Delete Link" config-ref="eip-ft-file-config" path="#[output application/java --- p('eip.fileTransfer.inboxDirectory') ++ '/mulesoft-patterns-billing-LINK.csv']" />
+			<file:read doc:name="Read Target After Deleting The Link" config-ref="eip-ft-file-config" path="#[output application/java --- p('eip.fileTransfer.inboxDirectory') ++ '/../mulesoft-patterns-billing-link-target.txt']" target="vTarget" targetValue="#[output application/java --- payload.^raw as String]" />
+			<file:delete doc:name="Delete Link Target" config-ref="eip-ft-file-config" path="#[output application/java --- p('eip.fileTransfer.inboxDirectory') ++ '/../mulesoft-patterns-billing-link-target.txt']" />
+			<file:delete doc:name="Delete Test Directory" config-ref="eip-ft-file-config" path="#[output application/java --- p('eip.fileTransfer.inboxDirectory') ++ '/mulesoft-patterns-billing-DIR.csv']" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="Only the regular files imported" expression="#[vars.vImports map $.orderId]" is="#[MunitTools::equalTo(['ORD-FT-ONE', 'ORD-FT-TWO'])]" />
+			<munit-tools:assert-that doc:name="Nothing rejected" expression="#[sizeOf(vars.vRejected)]" is="#[MunitTools::equalTo(0)]" />
+			<munit-tools:assert-that doc:name="Link and directory left in the inbox" expression="#[vars.vLeft orderBy $]" is="#[MunitTools::equalTo(['mulesoft-patterns-billing-DIR.csv', 'mulesoft-patterns-billing-LINK.csv'])]" />
+			<munit-tools:assert-that doc:name="Target untouched" expression="#[vars.vTarget contains 'ORD-FT-LINKED']" is="#[MunitTools::equalTo(true)]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="ft-nested-order-field-is-400-and-writes-nothing" description="File transfer producer: an order whose customerId is an object or whose amount is an array gets 400 naming the rule, and no file is written">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="billing-export-orders" />
+			<munit:enable-flow-source value="billing-get-imported-rows" />
+			<munit:enable-flow-source value="billing-get-rejected-files" />
+		</munit:enable-flow-sources>
+		<munit:execution>
+			<http:request doc:name="POST object field" config-ref="eip-self-http-request-config" method="POST" path="/eip/billing/exports" target="vObject" targetValue="#[output application/java --- { status: attributes.statusCode, body: payload }]">
+				<http:body><![CDATA[#[output application/json --- { exportId: 'EXP-NESTED', orders: [ { orderId: 'ORD-FT-N', customerId: { id: 'C-1' }, amount: 10, currency: 'BRL' } ] }]]]></http:body>
+				<http:response-validator>
+					<http:success-status-code-validator values="200..599" />
+				</http:response-validator>
+			</http:request>
+			<http:request doc:name="POST array field" config-ref="eip-self-http-request-config" method="POST" path="/eip/billing/exports" target="vArray" targetValue="#[attributes.statusCode]">
+				<http:body><![CDATA[#[output application/json --- { exportId: 'EXP-NESTED', orders: [ { orderId: 'ORD-FT-N', customerId: 'C-1', amount: [], currency: 'BRL' } ] }]]]></http:body>
+				<http:response-validator>
+					<http:success-status-code-validator values="200..599" />
+				</http:response-validator>
+			</http:request>
+			<flow-ref doc:name="Refer to sf-ft-test-snapshot" name="sf-ft-test-snapshot" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="Object refused" expression="#[vars.vObject.status]" is="#[MunitTools::equalTo(400)]" />
+			<munit-tools:assert-that doc:name="Says why" expression="#[vars.vObject.body.error]" is="#[MunitTools::equalTo('orderId, customerId, amount and currency must be single values, not objects or arrays')]" />
+			<munit-tools:assert-that doc:name="Array refused" expression="#[vars.vArray]" is="#[MunitTools::equalTo(400)]" />
+			<munit-tools:assert-that doc:name="Nothing written" expression="#[sizeOf(vars.vInbox)]" is="#[MunitTools::equalTo(0)]" />
 		</munit:validation>
 	</munit:test>
 

@@ -52,6 +52,7 @@ The open/closed example uses the same idea: `payment.flow.<method>` in `app.yaml
 | `src/main/resources/config/app.yaml` | Port, OCP payment routing, DIP repository choice and the EIP settings |
 | `src/main/resources/dwl/` | DataWeave modules of the translation examples |
 | `src/test/munit/solid/`, `src/test/munit/eip/` | MUnit suites, one per principle or pattern |
+| `src/test/java/` | A test-only helper that creates a symbolic link for the file transfer suite, which Mule has no operation for |
 | `docs/contracts/solid/` | RAML types of the LSP and ISP examples; documentation, not loaded by the app |
 | `requests.http` | Sample requests |
 

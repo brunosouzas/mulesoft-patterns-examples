@@ -466,6 +466,31 @@
 		</munit:validation>
 	</munit:test>
 
+	<munit:test name="wt-simulated-audit-system-answers-its-settings-and-receipts" description="Simulated audit system: PUT availability answers 200 with the settings (delayMillis 0 when omitted); POST of a copy answers 201 with an auditId, and that copy is listed">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="audit-receive-order-copy" />
+			<munit:enable-flow-source value="audit-set-availability" />
+			<munit:enable-flow-source value="audit-get-order-copies" />
+		</munit:enable-flow-sources>
+		<munit:execution>
+			<http:request doc:name="PUT availability" config-ref="eip-self-http-request-config" method="PUT" path="/eip/wire-tap/audit/availability" target="vPut" targetValue="#[output application/java --- { status: attributes.statusCode, body: payload }]">
+				<http:body><![CDATA[#[output application/json --- { available: true }]]]></http:body>
+			</http:request>
+			<http:request doc:name="POST copy" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/audit/copies" target="vPost" targetValue="#[output application/java --- { status: attributes.statusCode, body: payload }]">
+				<http:body><![CDATA[#[output application/json --- { orderId: 'ORD-WT-DIRECT', amount: 10 }]]]></http:body>
+			</http:request>
+			<http:request doc:name="GET copies" config-ref="eip-self-http-request-config" method="GET" path="/eip/wire-tap/audit/copies" target="vCopies" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="PUT 200" expression="#[vars.vPut.status]" is="#[MunitTools::equalTo(200)]" />
+			<munit-tools:assert-that doc:name="Settings echoed" expression="#[vars.vPut.body]" is="#[MunitTools::equalTo({ available: true, delayMillis: 0 })]" />
+			<munit-tools:assert-that doc:name="POST 201" expression="#[vars.vPost.status]" is="#[MunitTools::equalTo(201)]" />
+			<munit-tools:assert-that doc:name="Receipt only" expression="#[namesOf(vars.vPost.body) map ($ as String)]" is="#[MunitTools::equalTo(['auditId'])]" />
+			<munit-tools:assert-that doc:name="Audit id" expression="#[vars.vPost.body.auditId matches /AUD-[0-9a-f-]{36}/]" is="#[MunitTools::equalTo(true)]" />
+			<munit-tools:assert-that doc:name="Listed under that id" expression="#[vars.vCopies map $.auditId]" is="#[MunitTools::equalTo([vars.vPost.body.auditId])]" />
+		</munit:validation>
+	</munit:test>
+
 	<munit:test name="wt-invalid-audit-settings-are-refused" description="Simulated audit system: settings without a boolean available, or with a delay out of range, get 400">
 		<munit:enable-flow-sources>
 			<munit:enable-flow-source value="audit-set-availability" />

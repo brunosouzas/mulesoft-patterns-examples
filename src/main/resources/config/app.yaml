@@ -83,7 +83,10 @@ eip:
   # after reading it (processed or error). The inbox must exist when the application starts, so its default is
   # the operating system's temporary directory itself; processed and error are created on the first move. So
   # the app runs on any machine with no setup. Where the temporary directory is shared, none of the three is
-  # private to the application: point all three at private directories outside a demo. A real integration uses
+  # private to the application. With the sticky bit (/tmp on Linux), another user's regular file with a matching
+  # name is imported, and a file the application cannot move is read again on every poll for as long as it runs
+  # (symbolic links and directories are never read). Point all three at private directories outside a demo. A
+  # real integration uses
   # directories both applications can reach and that survive a restart.
   fileTransfer:
     inboxDirectory: "${java.io.tmpdir}"

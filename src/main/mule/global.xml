@@ -62,8 +62,8 @@ output application/json
 				</ee:message>
 			</ee:transform>
 		</on-error-continue>
-		<on-error-continue type="APP:GATEWAY_TIMEOUT" logException="false">
-			<set-variable variableName="httpStatus" value="504" />
+		<on-error-continue doc:name="On Error Continue (gateway timeout)" type="APP:GATEWAY_TIMEOUT" logException="false">
+			<set-variable doc:name="SET httpStatus" variableName="httpStatus" value="504" />
 			<ee:transform doc:name="Error body">
 				<ee:message>
 					<ee:set-payload><![CDATA[%dw 2.0
