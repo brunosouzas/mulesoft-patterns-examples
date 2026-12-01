@@ -12,6 +12,7 @@ flowchart LR
     Solid --> Sim[Simulated systems inside the app]
     Eip --> Sim
     Eip --> Store[(Object stores)]
+    Eip --> Dir[(Local directories, file transfer)]
     Config[config/app.yaml] -.-> App
     Articles[Articles on brunosouzas.com] -.->|cite paths and endpoints| App
 ```
@@ -51,10 +52,13 @@ The open/closed example uses the same idea: `payment.flow.<method>` in `app.yaml
 | `src/main/resources/config/app.yaml` | Port, OCP payment routing, DIP repository choice and the EIP settings |
 | `src/main/resources/dwl/` | DataWeave modules of the translation examples |
 | `src/test/munit/solid/`, `src/test/munit/eip/` | MUnit suites, one per principle or pattern |
+| `src/test/java/` | A test-only helper that creates a symbolic link for the file transfer suite, which Mule has no operation for |
 | `docs/contracts/solid/` | RAML types of the LSP and ISP examples; documentation, not loaded by the app |
 | `requests.http` | Sample requests |
 
-The global error handler answers `APP:BAD_REQUEST` with 400, `APP:NOT_FOUND` with 404, `APP:CONFLICT` with 409, `APP:SERVICE_UNAVAILABLE` with 503, `APP:COMPENSATION_FAILED` and any other error with 500, as JSON.
+The global error handler answers `APP:BAD_REQUEST` with 400, `APP:NOT_FOUND` with 404, `APP:CONFLICT` with 409, `APP:SERVICE_UNAVAILABLE` with 503, `APP:GATEWAY_TIMEOUT` with 504, `APP:COMPENSATION_FAILED` and any other error with 500, as JSON.
+
+The file transfer example is the only one that uses the file system: its producer and consumer share an inbox directory (`eip.fileTransfer.*` in `app.yaml`; the inbox must exist at startup and defaults to the OS temporary directory). MUnit points the three directories under `target/` through system properties in [`pom.xml`](../pom.xml).
 
 What each pattern example does is described in the [README](../README.md).
 

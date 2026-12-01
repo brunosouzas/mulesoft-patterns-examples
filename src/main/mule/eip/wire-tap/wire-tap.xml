@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+		http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+		http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+		http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+	<!--
+		WIRE TAP (Hohpe and Woolf): a fixed point on a channel that sends a copy of every message to a second
+		channel, to inspect or audit it, while the message goes on unchanged to its destination. Here every order
+		received is copied to a (simulated) audit system.
+
+		POST /eip/wire-tap/inline/orders   before: the audit copy is written inline, in the main flow. Audit down
+		                                   (500, 502, 503 or no connection) fails the order with 503, a timeout (or a
+		                                   504 from the audit system) with 504; audit slow delays it. After a timeout
+		                                   the order is not accepted, yet the audit system may still record a copy of
+		                                   it (the simulator does).
+		POST /eip/wire-tap/orders          after: an Async scope with its own Try sends the copy. The order is
+		                                   accepted whether the audit system is up, slow or down.
+		Simulated audit system (wire-tap-audit.xml):
+		POST /eip/wire-tap/audit/copies, PUT /eip/wire-tap/audit/availability, GET /eip/wire-tap/audit/copies
+
+		Why an Async scope: "The main flow continues to execute while it initiates and processes the Async scope",
+		the result of the scope is not passed back to the main flow, and the scope does not inherit the flow's
+		error handler, so errors are handled with a Try inside it
+		(https://docs.mulesoft.com/mule-runtime/latest/async-scope-reference). The tap sends the payload as it was
+		received; what the branch does afterwards to its payload (the audit system's answer) and its variables stays
+		in the branch. The same documentation says the payload objects are not copied, only referenced: a processor
+		that replaces the payload is safe, Java code that mutates a shared object inside the branch is not.
+
+		THE TAP IS LOSSY, AND A FAILED CALL DOES NOT SAY WHAT HAPPENED. The copy lives only in memory while the
+		branch runs: if the audit system refuses it (switched off, 503) or the application stops before the branch
+		finishes, the copy is gone. If the call times out (eip.wireTap.auditTimeoutMillis) the outcome is unknown:
+		the audit system may still be working and record the copy later, and this simulator does. This example logs
+		a WARN ("not confirmed") and does not retry; a retry could record the copy twice. Use a wire tap only for
+		copies you can afford to lose (monitoring, sampling, debugging). An audit record that must not be lost needs
+		to be persisted before the order is acknowledged and delivered with retries to a receiver that tolerates
+		repeats: that is guaranteed delivery (eip/guaranteed-delivery), or a persistent queue.
+
+		maxConcurrency is deliberately not set on the Async scope. The documentation says that at the maximum the
+		scope "cannot receive additional requests" and points to the back-pressure page, which describes flow
+		sources and not this scope (https://docs.mulesoft.com/mule-runtime/latest/tuning-backpressure-maxconcurrency).
+		What Mule 4.9.17 does, read in its AsyncDelegateMessageProcessor class: the main flow neither waits nor
+		fails; each event the scope cannot take goes into an in-memory queue with no size limit and is handed over
+		later, and that queue is cleared when the scope stops. A throwaway test with maxConcurrency="1" and a 1.5 s
+		audit system agrees on the first part: five orders were answered in 48 ms and the five copies arrived one
+		every 1.5 s. So a limit bounds the concurrent calls to the audit
+		system but not memory or loss, and nothing here justifies a number. The response timeout
+		(eip.wireTap.auditTimeoutMillis) bounds how long one copy can hang.
+
+		Not the neighbouring patterns: a recipient list (eip/recipient-list) chooses recipients by content and the
+		caller learns the result of each delivery; publish-subscribe delivers to every subscriber through a broker;
+		guaranteed delivery persists before acknowledging. A wire tap is a side copy the main flow does not depend on.
+
+		Repeated requests: the accepted order is written by orderId (a repeat overwrites the same record) and the
+		audit system records every copy it receives, as an audit trail of requests should. There is no deduplication
+		here (see eip/idempotent-receiver).
+	-->
+	<os:object-store name="eip-wt-orders-store" doc:name="Wire Tap Accepted Orders Object Store" persistent="false" />
+
+	<flow name="order-accept-with-inline-audit" doc:description="Wire tap, before: writes the order's audit copy inline in the main flow and accepts the order only after the audit system answered, so a slow or unavailable audit system delays or fails the order.">
+		<http:listener doc:name="POST /eip/wire-tap/inline/orders" config-ref="http-listener-config" path="/eip/wire-tap/inline/orders" allowedMethods="POST">
+			<http:response statusCode="#[vars.httpStatus default 201]" />
+		</http:listener>
+		<flow-ref doc:name="Refer to sf-validate-tapped-order" name="sf-validate-tapped-order" />
+		<try doc:name="Try Write Audit Copy Inline">
+			<http:request doc:name="POST Audit Copy Inline" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/audit/copies" responseTimeout="${eip.wireTap.auditTimeoutMillis}" target="vAuditReply">
+				<http:body><![CDATA[#[payload]]]></http:body>
+			</http:request>
+			<error-handler>
+				<on-error-continue doc:name="On Error Continue (audit system timed out)" type="HTTP:TIMEOUT, HTTP:GATEWAY_TIMEOUT" logException="false">
+					<set-variable doc:name="SET vAuditFailure" variableName="vAuditFailure" value="TIMEOUT" />
+				</on-error-continue>
+				<on-error-continue doc:name="On Error Continue (audit system unavailable)" type="HTTP:INTERNAL_SERVER_ERROR, HTTP:BAD_GATEWAY, HTTP:SERVICE_UNAVAILABLE, HTTP:CONNECTIVITY" logException="false">
+					<set-variable doc:name="SET vAuditFailure" variableName="vAuditFailure" value="UNAVAILABLE" />
+				</on-error-continue>
+			</error-handler>
+		</try>
+		<choice doc:name="Check Audit Outcome">
+			<when expression="#[vars.vAuditFailure == 'TIMEOUT']">
+				<raise-error doc:name="Raise GATEWAY_TIMEOUT Error - Audit timed out" type="APP:GATEWAY_TIMEOUT" description="Audit system timed out, order not accepted" />
+			</when>
+			<when expression="#[vars.vAuditFailure == 'UNAVAILABLE']">
+				<raise-error doc:name="Raise SERVICE_UNAVAILABLE Error - Audit unavailable" type="APP:SERVICE_UNAVAILABLE" description="Audit system unavailable, order not accepted" />
+			</when>
+		</choice>
+		<flow-ref doc:name="Refer to sf-accept-tapped-order" name="sf-accept-tapped-order" />
+	</flow>
+
+	<flow name="order-accept-with-wire-tap" doc:description="Wire tap, after: sends a copy of the order to the audit system from an Async scope with its own error handling, and accepts the order without waiting for it.">
+		<http:listener doc:name="POST /eip/wire-tap/orders" config-ref="http-listener-config" path="/eip/wire-tap/orders" allowedMethods="POST">
+			<http:response statusCode="#[vars.httpStatus default 201]" />
+		</http:listener>
+		<flow-ref doc:name="Refer to sf-validate-tapped-order" name="sf-validate-tapped-order" />
+		<async doc:name="Async Wire Tap">
+			<try doc:name="Try Send Audit Copy">
+				<http:request doc:name="POST Audit Copy From Tap" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/audit/copies" responseTimeout="${eip.wireTap.auditTimeoutMillis}">
+					<http:body><![CDATA[#[payload]]]></http:body>
+				</http:request>
+				<logger doc:name="INFO: Log audit copy sent" level="INFO" message="#['Audit copy of orderId=' ++ vars.vOrderId ++ ' sent, correlationId=' ++ correlationId]" />
+				<error-handler>
+					<on-error-continue doc:name="On Error Continue (audit copy not confirmed)" type="ANY" logException="false">
+						<logger doc:name="WARN: Log audit copy not confirmed" level="WARN" message="#['Audit copy of orderId=' ++ vars.vOrderId ++ ' not confirmed: ' ++ error.errorType.namespace ++ ':' ++ error.errorType.identifier ++ ', correlationId=' ++ correlationId]" />
+					</on-error-continue>
+				</error-handler>
+			</try>
+		</async>
+		<flow-ref doc:name="Refer to sf-accept-tapped-order" name="sf-accept-tapped-order" />
+	</flow>
+
+	<sub-flow name="sf-validate-tapped-order" doc:description="Rejects (400) a request that is not an order with an orderId, and keeps the orderId in vOrderId.">
+		<choice doc:name="Validate Tapped Order">
+			<when expression="#[(not (payload is Object)) or (not (payload.orderId is String)) or isEmpty(payload.orderId)]">
+				<raise-error doc:name="Raise BAD_REQUEST Error - Missing orderId" type="APP:BAD_REQUEST" description="orderId is required" />
+			</when>
+		</choice>
+		<set-variable doc:name="SET vOrderId" variableName="vOrderId" value="#[payload.orderId]" />
+	</sub-flow>
+
+	<sub-flow name="sf-accept-tapped-order" doc:description="Records the accepted order and answers with it as the main flow holds it.">
+		<os:store doc:name="Record Accepted Order" key="#[vars.vOrderId]" objectStore="eip-wt-orders-store">
+			<os:value><![CDATA[#[output application/java --- payload]]]></os:value>
+		</os:store>
+		<logger doc:name="INFO: Log order accepted" level="INFO" message="#['Order ' ++ vars.vOrderId ++ ' accepted, correlationId=' ++ correlationId]" />
+		<ee:transform doc:name="Build Accepted Response">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ orderId: vars.vOrderId, status: "ACCEPTED", order: payload }]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+	</sub-flow>
+</mule>
