@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns:file="http://www.mulesoft.org/schema/mule/file"
+	xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+		http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+		http://www.mulesoft.org/schema/mule/file http://www.mulesoft.org/schema/mule/file/current/mule-file.xsd
+		http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+		http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+	<!--
+		FILE TRANSFER (Hohpe and Woolf, an integration style, not a messaging pattern): one application writes a file
+		with its data and another reads it later. The two share only the directory, the file name convention and
+		the file format. Here a producer exports orders to a CSV file for billing, and a consumer polls the
+		directory, records the rows and moves the file away.
+
+		POST /eip/billing/exports          producer: writes mulesoft-patterns-billing-{exportId}.csv to the inbox, 202; 409
+		                                   while a file with that name is still in the inbox
+		(consumer: flow billing-import-export-file, started by the File connector's On New or Updated File source)
+		GET  /eip/billing/imports          the rows the consumer recorded
+		GET  /eip/billing/rejected-files   the files the consumer rejected, with the reason
+
+		NEVER A HALF-WRITTEN FILE. The producer writes under a temporary name (...csv.{uuid}.tmp) and renames it to
+		the final name when the content is complete; the consumer's matcher takes only mulesoft-patterns-billing-*.csv, so it
+		cannot see the file before the rename. File connector 1.5.7 renames with Java's ATOMIC_MOVE (read in its
+		LocalRenameCommand class; the connector documentation does not promise it), and both names are in the same
+		directory. When you do not control the producer, the source has timeBetweenSizeCheck, which waits for the
+		size to stop changing: a heuristic, because a writer that pauses longer than that looks finished
+		(https://docs.mulesoft.com/file-connector/latest/file-documentation).
+
+		REPEATED FILE NAMES. The producer renames with overwrite="false": a second export with the same exportId is
+		refused (409) while the first file is still in the inbox, and its temporary file is deleted. The connector
+		checks that the target exists and then moves (with REPLACE_EXISTING), which is not one atomic step, so the
+		producer flow runs one export at a time (maxConcurrency="1"); another writer outside this flow is not
+		covered. Once the consumer
+		has moved the first file, the same name can arrive again: the consumer archives every file under a unique
+		name ({name}.{uuid}.csv), so nothing in processed or error is overwritten. Without the unique name the move
+		fails because the target exists, the file stays in the inbox and is read again on every poll (observed with
+		a throwaway test that set renameTo to the original name). Whether a
+		second delivery of the same data should be billed twice is the receiver's job (eip/idempotent-receiver);
+		this example records every delivery.
+
+		AFTER PROCESSING. The listener moves the file with moveToDirectory and renameTo, both set by the flow:
+		processed for valid content, error for invalid content (all or nothing: one bad row rejects the file; the
+		Invalid Message Channel idea applied to files). applyPostActionWhenFailed="false": when processing fails for
+		any other reason, the file stays in the inbox and the next poll reads it again. The source's default is true,
+		which would apply the post action to a file that was never processed. This needs the flow's own error
+		handler with on-error-propagate: the application's default error handler uses on-error-continue, which makes
+		a failed run count as successful. Observed with the flow's handler removed: the post action ran with the new
+		name and no target directory yet, so the file was renamed inside the inbox and read again on every poll, its
+		name one UUID longer each time. A file that always fails is retried forever, with an ERROR logged each time; a real
+		integration limits the attempts (see eip/guaranteed-delivery).
+		The record is written under a key made of the file's name, modification time and size, so reading the same
+		file again (for example after the move failed) rewrites the same record instead of adding one.
+
+		NO WATERMARK (watermarkMode="DISABLED"): files leave the inbox once handled, so there is nothing to skip. A
+		timestamp watermark picks only files newer than the last ones seen, and a renamed file keeps the
+		modification time of its last write, so it can be older than a file already processed.
+
+		CLUSTER AND CLOUD. primaryNodeOnly="true" is set explicitly, because the connector documentation gives no
+		default: in a cluster only the primary node polls, so two nodes do not read the same file
+		(https://docs.mulesoft.com/mule-runtime/latest/mule-high-availability-ha-clusters). It does not coordinate
+		separate applications or CloudHub replicas that do not form a cluster. On CloudHub the local disk is
+		ephemeral and private to each worker or replica: files are deleted on restart and another replica cannot see
+		them (https://docs.mulesoft.com/cloudhub-2/ch2-understand-app-restart,
+		https://docs.mulesoft.com/runtime-manager/developing-applications-for-cloudhub). There, use SFTP, an object storage
+		service or a shared server; this example uses the local disk only to run with no external system.
+
+		DIRECTORIES (eip.fileTransfer.* in app.yaml). The inbox must exist when the application starts: the source
+		fails to start when it does not ("Path '...' doesn't exist"), so its default is the operating system's
+		temporary directory, which always exists, and the file name prefix mulesoft-patterns-billing- keeps the
+		consumer to this example's files. On a machine whose temporary directory is shared, any user can put a file
+		with that name there: point the inbox at a private directory outside a demo. processed and error are
+		created on the first move.
+	-->
+	<file:config name="eip-ft-file-config" doc:name="Billing File Config">
+		<file:connection workingDir="${java.io.tmpdir}" />
+	</file:config>
+
+	<os:object-store name="eip-ft-imports-store" doc:name="Billing Imports Object Store" persistent="false" />
+	<os:object-store name="eip-ft-rejected-files-store" doc:name="Billing Rejected Files Object Store" persistent="false" />
+
+	<flow name="billing-export-orders" maxConcurrency="1" doc:description="File transfer, producer: writes the orders to a CSV file under a temporary name in the inbox and renames it to its final name when complete; never overwrites a file already there.">
+		<http:listener doc:name="POST /eip/billing/exports" config-ref="http-listener-config" path="/eip/billing/exports" allowedMethods="POST">
+			<http:response statusCode="#[vars.httpStatus default 202]" />
+		</http:listener>
+		<choice doc:name="Validate Export Request">
+			<when expression="#[(not (payload is Object)) or (not (payload.exportId is String)) or (not ((payload.exportId default '') matches /[A-Za-z0-9][A-Za-z0-9-]{0,39}/)) or (not (payload.orders is Array)) or isEmpty(payload.orders) or (not isEmpty((payload.orders default []) filter (not ($ is Object))))]">
+				<raise-error doc:name="Raise BAD_REQUEST Error - Invalid export" type="APP:BAD_REQUEST" description="exportId (letters, digits and hyphens, up to 40) and a non-empty orders array are required" />
+			</when>
+		</choice>
+		<set-variable doc:name="SET vExportId" variableName="vExportId" value="#[payload.exportId]" />
+		<set-variable doc:name="SET vFileName" variableName="vFileName" value="#['mulesoft-patterns-billing-' ++ vars.vExportId ++ '.csv']" />
+		<set-variable doc:name="SET vTemporaryPath" variableName="vTemporaryPath" value="#[output application/java --- p('eip.fileTransfer.inboxDirectory') ++ '/' ++ vars.vFileName ++ '.' ++ uuid() ++ '.tmp']" />
+		<ee:transform doc:name="Build Billing Csv">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/csv header=true
+---
+payload.orders map (order) -> {
+	orderId: order.orderId,
+	customerId: order.customerId,
+	amount: order.amount,
+	currency: order.currency
+}]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+		<try doc:name="Try Publish Export File">
+			<file:write doc:name="Write Temporary File" config-ref="eip-ft-file-config" path="#[vars.vTemporaryPath]" mode="CREATE_NEW" />
+			<file:rename doc:name="Rename To Final Name" config-ref="eip-ft-file-config" path="#[vars.vTemporaryPath]" to="#[vars.vFileName]" overwrite="false" />
+			<error-handler>
+				<on-error-continue doc:name="On Error Continue (a file with this name is waiting)" type="FILE:FILE_ALREADY_EXISTS" logException="false">
+					<set-variable doc:name="SET vNameTaken" variableName="vNameTaken" value="#[true]" />
+					<file:delete doc:name="Delete Refused Temporary File" config-ref="eip-ft-file-config" path="#[vars.vTemporaryPath]" />
+				</on-error-continue>
+			</error-handler>
+		</try>
+		<choice doc:name="Check File Published">
+			<when expression="#[vars.vNameTaken default false]">
+				<raise-error doc:name="Raise CONFLICT Error - Export file waiting" type="APP:CONFLICT" description="A file for this exportId is already waiting to be consumed" />
+			</when>
+		</choice>
+		<logger doc:name="INFO: Log export written" level="INFO" message="#['Billing export ' ++ vars.vFileName ++ ' written, correlationId=' ++ correlationId]" />
+		<set-payload doc:name="Set Exported Response" value="#[output application/json --- { exportId: vars.vExportId, fileName: vars.vFileName, status: 'EXPORTED' }]" />
+	</flow>
+
+	<flow name="billing-import-export-file" doc:description="File transfer, consumer: reads each complete export file in the inbox, records its rows and moves it to processed, or records why it is invalid and moves it to error; a failed run leaves it in the inbox.">
+		<file:listener doc:name="On New Billing Export File" config-ref="eip-ft-file-config" directory="${eip.fileTransfer.inboxDirectory}" recursive="false" watermarkMode="DISABLED" primaryNodeOnly="true" applyPostActionWhenFailed="false" moveToDirectory="#[vars.vArchiveDirectory]" renameTo="#[vars.vArchiveName]" outputMimeType="text/plain">
+			<scheduling-strategy>
+				<fixed-frequency frequency="${eip.fileTransfer.pollFrequencyMillis}" timeUnit="MILLISECONDS" />
+			</scheduling-strategy>
+			<file:matcher filenamePattern="mulesoft-patterns-billing-*.csv" />
+		</file:listener>
+		<set-variable doc:name="SET vFileName" variableName="vFileName" value="#[attributes.fileName]" />
+		<set-variable doc:name="SET vArchiveName" variableName="vArchiveName" value="#[(attributes.fileName replace /\.csv$/ with '') ++ '.' ++ uuid() ++ '.csv']" />
+		<set-variable doc:name="SET vReceiptKey" variableName="vReceiptKey" value="#[attributes.fileName ++ '@' ++ (attributes.lastModifiedTime as String) ++ ':' ++ (attributes.size as String)]" />
+		<set-variable doc:name="SET vContent" variableName="vContent" value="#[output application/java --- payload as String]" />
+		<flow-ref doc:name="Refer to sf-check-billing-file" name="sf-check-billing-file" />
+		<choice doc:name="Route Valid Or Invalid File">
+			<when expression="#[isEmpty(vars.vViolations)]">
+				<os:store doc:name="Record Imported Rows" key="#[vars.vReceiptKey]" objectStore="eip-ft-imports-store">
+					<os:value><![CDATA[#[output application/java --- { fileName: vars.vFileName, archivedAs: vars.vArchiveName, importedAt: now() as String, rows: vars.vRows }]]]></os:value>
+				</os:store>
+				<set-variable doc:name="SET vArchiveDirectory" variableName="vArchiveDirectory" value="${eip.fileTransfer.processedDirectory}" />
+				<logger doc:name="INFO: Log file imported" level="INFO" message="#['Billing file ' ++ vars.vFileName ++ ' imported, rows=' ++ sizeOf(vars.vRows) ++ ', archived as ' ++ vars.vArchiveName ++ ', correlationId=' ++ correlationId]" />
+			</when>
+			<otherwise>
+				<os:store doc:name="Record Rejected File" key="#[vars.vReceiptKey]" objectStore="eip-ft-rejected-files-store">
+					<os:value><![CDATA[#[output application/java --- { fileName: vars.vFileName, archivedAs: vars.vArchiveName, rejectedAt: now() as String, reason: vars.vViolations joinBy '; ' }]]]></os:value>
+				</os:store>
+				<set-variable doc:name="SET vArchiveDirectory" variableName="vArchiveDirectory" value="${eip.fileTransfer.errorDirectory}" />
+				<logger doc:name="WARN: Log file rejected" level="WARN" message="#['Billing file ' ++ vars.vFileName ++ ' rejected, violations=' ++ sizeOf(vars.vViolations) ++ ', archived as ' ++ vars.vArchiveName ++ ', correlationId=' ++ correlationId]" />
+			</otherwise>
+		</choice>
+		<error-handler>
+			<on-error-propagate doc:name="On Error Propagate (processing failed, the file stays in the inbox)" type="ANY" logException="true">
+				<logger doc:name="ERROR: Log file left in inbox" level="ERROR" message="#['Billing file ' ++ (vars.vFileName default 'unknown') ++ ' not processed, left in the inbox for the next poll: ' ++ error.errorType.namespace ++ ':' ++ error.errorType.identifier ++ ', correlationId=' ++ correlationId]" />
+			</on-error-propagate>
+		</error-handler>
+	</flow>
+
+	<sub-flow name="sf-check-billing-file" doc:description="Parses the file content in vContent as CSV and sets vRows with the typed rows, and vViolations with what makes the file invalid (empty when it is valid).">
+		<try doc:name="Try Check Billing Csv">
+			<ee:transform doc:name="List File Violations">
+				<ee:variables>
+					<ee:set-variable variableName="vViolations"><![CDATA[%dw 2.0
+output application/java
+var header = "orderId,customerId,amount,currency"
+var lines = (vars.vContent splitBy /\r?\n/) filter (not isBlank($))
+var rows = read(vars.vContent, "application/csv", { header: true })
+fun rowViolations(row, line) =
+	if (sizeOf(row) != 4) ["line $(line): 4 columns are required"]
+	else [
+		("line $(line): orderId is required") if (isBlank(row.orderId default "")),
+		("line $(line): customerId is required") if (isBlank(row.customerId default "")),
+		("line $(line): amount must be a positive number") if (not isPositiveAmount(row.amount default "")),
+		("line $(line): currency must be a 3-letter code") if (not ((row.currency default "") matches /[A-Z]{3}/))
+	]
+fun isPositiveAmount(value: String) =
+	if (value matches /\d+(\.\d{1,2})?/) (value as Number) > 0 else false
+---
+if (isEmpty(lines)) ["the file is empty"]
+else if (lines[0] != header) ["the header must be $(header)"]
+else if (isEmpty(rows)) ["the file has no rows"]
+else flatten(rows map (row, index) -> rowViolations(row, index + 2))]]></ee:set-variable>
+				</ee:variables>
+			</ee:transform>
+			<error-handler>
+				<on-error-continue doc:name="On Error Continue (not readable as CSV)" type="MULE:EXPRESSION" logException="false">
+					<set-variable doc:name="SET vViolations" variableName="vViolations" value="#[output application/java --- ['the file is not readable CSV']]" />
+				</on-error-continue>
+			</error-handler>
+		</try>
+		<choice doc:name="Check File Valid">
+			<when expression="#[isEmpty(vars.vViolations)]">
+				<ee:transform doc:name="Build Typed Rows">
+					<ee:variables>
+						<ee:set-variable variableName="vRows"><![CDATA[%dw 2.0
+output application/java
+---
+read(vars.vContent, "application/csv", { header: true }) map (row) -> {
+	orderId: row.orderId,
+	customerId: row.customerId,
+	amount: row.amount as Number,
+	currency: row.currency
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</when>
+		</choice>
+	</sub-flow>
+
+	<flow name="billing-get-imported-rows" doc:description="GET /eip/billing/imports: every row the consumer recorded, with the file it came from, in import order.">
+		<http:listener doc:name="GET /eip/billing/imports" config-ref="http-listener-config" path="/eip/billing/imports" allowedMethods="GET">
+			<http:response statusCode="#[vars.httpStatus default 200]" />
+		</http:listener>
+		<os:retrieve-all doc:name="Read Imports" objectStore="eip-ft-imports-store" />
+		<ee:transform doc:name="List Imported Rows">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+flatten(((payload pluck $) orderBy $.importedAt) map (file) ->
+	file.rows map (row) -> row ++ { fileName: file.fileName, archivedAs: file.archivedAs, importedAt: file.importedAt })]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+	</flow>
+
+	<flow name="billing-get-rejected-files" doc:description="GET /eip/billing/rejected-files: the files the consumer rejected, with the reason, oldest first.">
+		<http:listener doc:name="GET /eip/billing/rejected-files" config-ref="http-listener-config" path="/eip/billing/rejected-files" allowedMethods="GET">
+			<http:response statusCode="#[vars.httpStatus default 200]" />
+		</http:listener>
+		<os:retrieve-all doc:name="Read Rejected Files" objectStore="eip-ft-rejected-files-store" />
+		<set-payload doc:name="Set Rejected Files As JSON" value="#[output application/json --- (payload pluck $) orderBy $.rejectedAt]" />
+	</flow>
+</mule>

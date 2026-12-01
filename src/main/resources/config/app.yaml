@@ -76,3 +76,16 @@ eip:
   processManager:
     paymentLimit: "1000"
     replyPath: "/eip/process-manager/replies"
+  # Wire tap: how long a call to the simulated audit system may take, inline or tapped, before it fails.
+  wireTap:
+    auditTimeoutMillis: "5000"
+  # File transfer: the directory the billing producer writes to (inbox) and where the consumer moves each file
+  # after reading it (processed or error). The inbox must exist when the application starts, so its default is
+  # the operating system's temporary directory itself; processed and error are created on the first move. So
+  # the app runs on any machine with no setup; a real integration uses a directory both applications can reach
+  # and that survives a restart. How often the consumer looks for new files.
+  fileTransfer:
+    inboxDirectory: "${java.io.tmpdir}"
+    processedDirectory: "${java.io.tmpdir}/mulesoft-patterns-examples/billing/processed"
+    errorDirectory: "${java.io.tmpdir}/mulesoft-patterns-examples/billing/error"
+    pollFrequencyMillis: "1000"

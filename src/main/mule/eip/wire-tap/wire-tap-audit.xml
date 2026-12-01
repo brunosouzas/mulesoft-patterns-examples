@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+		http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+		http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+		http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+	<!--
+		Simulated audit system for the wire tap example. It can be switched off or made slow (PUT
+		/eip/wire-tap/audit/availability { "available": false, "delayMillis": 0 }): switched off it answers 503 to
+		every copy; slow, it waits delayMillis (at most 30000) before it records the copy and answers 201.
+	-->
+	<os:object-store name="eip-wt-audit-copies-store" doc:name="Simulated Audit Copies Object Store" persistent="false" />
+	<os:object-store name="eip-wt-audit-settings-store" doc:name="Simulated Audit Settings Object Store" persistent="false" />
+
+	<flow name="audit-receive-order-copy" doc:description="Simulated audit system: records each order copy it receives, with its correlation ID, after the configured delay; answers 503 while switched off.">
+		<http:listener doc:name="POST /eip/wire-tap/audit/copies" config-ref="http-listener-config" path="/eip/wire-tap/audit/copies" allowedMethods="POST">
+			<http:response statusCode="#[vars.httpStatus default 201]" />
+		</http:listener>
+		<os:retrieve doc:name="Read Audit Settings" key="settings" objectStore="eip-wt-audit-settings-store" target="vSettings">
+			<os:default-value><![CDATA[#[output application/java --- { available: true, delayMillis: 0 }]]]></os:default-value>
+		</os:retrieve>
+		<choice doc:name="Check Audit Available">
+			<when expression="#[not vars.vSettings.available]">
+				<raise-error doc:name="Raise SERVICE_UNAVAILABLE Error - Audit down" type="APP:SERVICE_UNAVAILABLE" description="Audit system unavailable" />
+			</when>
+		</choice>
+		<set-variable doc:name="SET vAuditId" variableName="vAuditId" value="#['AUD-' ++ uuid()]" />
+		<ee:transform doc:name="Build Audit Record After Delay">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/java
+import wait from dw::Runtime
+var received = { auditId: vars.vAuditId, correlationId: correlationId, order: payload }
+---
+(received wait (vars.vSettings.delayMillis as Number)) ++ { receivedAt: now() as String }]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+		<os:store doc:name="Record Audit Copy" key="#[vars.vAuditId]" objectStore="eip-wt-audit-copies-store">
+			<os:value><![CDATA[#[payload]]]></os:value>
+		</os:store>
+		<logger doc:name="INFO: Log audit copy received" level="INFO" message="#['Audit copy ' ++ vars.vAuditId ++ ' received, correlationId=' ++ correlationId]" />
+		<set-payload doc:name="Set Audit Receipt" value="#[output application/json --- { auditId: vars.vAuditId }]" />
+	</flow>
+
+	<flow name="audit-set-availability" doc:description="Simulated audit system: switches it on or off and sets its delay, to show what the inline write and the wire tap do.">
+		<http:listener doc:name="PUT /eip/wire-tap/audit/availability" config-ref="http-listener-config" path="/eip/wire-tap/audit/availability" allowedMethods="PUT">
+			<http:response statusCode="#[vars.httpStatus default 200]" />
+		</http:listener>
+		<choice doc:name="Validate Audit Settings">
+			<when expression="#[(not (payload is Object)) or (not (payload.available is Boolean)) or (not ((payload.delayMillis default 0) is Number)) or ((payload.delayMillis default 0) &lt; 0) or ((payload.delayMillis default 0) &gt; 30000)]">
+				<raise-error doc:name="Raise BAD_REQUEST Error - Invalid settings" type="APP:BAD_REQUEST" description="available must be true or false, delayMillis a number from 0 to 30000" />
+			</when>
+		</choice>
+		<set-variable doc:name="SET vSettings" variableName="vSettings" value="#[output application/java --- { available: payload.available, delayMillis: payload.delayMillis default 0 }]" />
+		<os:store doc:name="Store Audit Settings" key="settings" objectStore="eip-wt-audit-settings-store">
+			<os:value><![CDATA[#[vars.vSettings]]]></os:value>
+		</os:store>
+		<set-payload doc:name="Set Settings Response" value="#[output application/json --- vars.vSettings]" />
+	</flow>
+
+	<flow name="audit-get-order-copies" doc:description="Simulated audit system: the order copies received, oldest first.">
+		<http:listener doc:name="GET /eip/wire-tap/audit/copies" config-ref="http-listener-config" path="/eip/wire-tap/audit/copies" allowedMethods="GET">
+			<http:response statusCode="#[vars.httpStatus default 200]" />
+		</http:listener>
+		<os:retrieve-all doc:name="Read Audit Copies" objectStore="eip-wt-audit-copies-store" />
+		<set-payload doc:name="Set Audit Copies As JSON" value="#[output application/json --- (payload pluck $) orderBy $.receivedAt]" />
+	</flow>
+</mule>

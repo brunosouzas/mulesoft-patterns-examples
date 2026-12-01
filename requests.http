@@ -360,3 +360,76 @@ POST {{base}}/eip/process-manager/replies
 Content-Type: application/json
 
 { "processId": "PM-replace-me", "step": "INVOICE", "outcome": "ISSUED" }
+
+### EIP wire tap — switch the simulated audit system off, then compare the inline write (503) with the tap (201)
+PUT {{base}}/eip/wire-tap/audit/availability
+Content-Type: application/json
+
+{ "available": false }
+
+###
+POST {{base}}/eip/wire-tap/inline/orders
+Content-Type: application/json
+
+{ "orderId": "ORD-7001", "amount": 120 }
+
+###
+POST {{base}}/eip/wire-tap/orders
+Content-Type: application/json
+
+{ "orderId": "ORD-7002", "amount": 120 }
+
+###
+# Slow audit (3 s): the inline write waits, the tap answers at once
+PUT {{base}}/eip/wire-tap/audit/availability
+Content-Type: application/json
+
+{ "available": true, "delayMillis": 3000 }
+
+###
+POST {{base}}/eip/wire-tap/inline/orders
+Content-Type: application/json
+
+{ "orderId": "ORD-7003", "amount": 80 }
+
+###
+POST {{base}}/eip/wire-tap/orders
+Content-Type: application/json
+
+{ "orderId": "ORD-7004", "amount": 80 }
+
+###
+# The copies received; the one lost while the audit system was off never arrives
+GET {{base}}/eip/wire-tap/audit/copies
+
+###
+PUT {{base}}/eip/wire-tap/audit/availability
+Content-Type: application/json
+
+{ "available": true, "delayMillis": 0 }
+
+###
+# The simulated audit system's own endpoint, called by both order flows
+POST {{base}}/eip/wire-tap/audit/copies
+Content-Type: application/json
+
+{ "orderId": "ORD-7005", "amount": 10 }
+
+### EIP file transfer — export a CSV file; the consumer reads it within about a second
+POST {{base}}/eip/billing/exports
+Content-Type: application/json
+
+{ "exportId": "EXP-7101", "orders": [ { "orderId": "ORD-7101", "customerId": "C-1", "amount": 120.5, "currency": "BRL" }, { "orderId": "ORD-7102", "customerId": "C-2", "amount": 80, "currency": "EUR" } ] }
+
+###
+# A row without customerId and with a negative amount: the consumer rejects the whole file
+POST {{base}}/eip/billing/exports
+Content-Type: application/json
+
+{ "exportId": "EXP-7102", "orders": [ { "orderId": "ORD-7103", "amount": -5, "currency": "BRL" } ] }
+
+###
+GET {{base}}/eip/billing/imports
+
+###
+GET {{base}}/eip/billing/rejected-files
