@@ -16,7 +16,10 @@
 		received is copied to a (simulated) audit system.
 
 		POST /eip/wire-tap/inline/orders   before: the audit copy is written inline, in the main flow. Audit down
-		                                   fails the order (503, 504 on a timeout); audit slow delays it.
+		                                   (500, 502, 503 or no connection) fails the order with 503, a timeout (or a
+		                                   504 from the audit system) with 504; audit slow delays it. After a timeout
+		                                   the order is not accepted, yet the audit system may still record a copy of
+		                                   it (the simulator does).
 		POST /eip/wire-tap/orders          after: an Async scope with its own Try sends the copy. The order is
 		                                   accepted whether the audit system is up, slow or down.
 		Simulated audit system (wire-tap-audit.xml):
@@ -30,11 +33,14 @@
 		in the branch. The same documentation says the payload objects are not copied, only referenced: a processor
 		that replaces the payload is safe, Java code that mutates a shared object inside the branch is not.
 
-		THE TAP IS LOSSY. The copy lives only in memory while the branch runs: if the audit system refuses it, if
-		the call times out, or if the application stops before the branch finishes, the copy is gone. This example
-		logs a WARN and does not retry. Use it only for copies you can afford to lose (monitoring, sampling,
-		debugging). An audit record that must not be lost needs to be persisted before the order is acknowledged and
-		delivered with retries: that is guaranteed delivery (eip/guaranteed-delivery), or a persistent queue.
+		THE TAP IS LOSSY, AND A FAILED CALL DOES NOT SAY WHAT HAPPENED. The copy lives only in memory while the
+		branch runs: if the audit system refuses it (switched off, 503) or the application stops before the branch
+		finishes, the copy is gone. If the call times out (eip.wireTap.auditTimeoutMillis) the outcome is unknown:
+		the audit system may still be working and record the copy later, and this simulator does. This example logs
+		a WARN ("not confirmed") and does not retry; a retry could record the copy twice. Use a wire tap only for
+		copies you can afford to lose (monitoring, sampling, debugging). An audit record that must not be lost needs
+		to be persisted before the order is acknowledged and delivered with retries to a receiver that tolerates
+		repeats: that is guaranteed delivery (eip/guaranteed-delivery), or a persistent queue.
 
 		maxConcurrency is deliberately not set on the Async scope. The documentation says that at the maximum the
 		scope "cannot receive additional requests" and points to the back-pressure page, which describes flow
@@ -67,10 +73,10 @@
 				<http:body><![CDATA[#[payload]]]></http:body>
 			</http:request>
 			<error-handler>
-				<on-error-continue doc:name="On Error Continue (audit system timed out)" type="HTTP:TIMEOUT" logException="false">
+				<on-error-continue doc:name="On Error Continue (audit system timed out)" type="HTTP:TIMEOUT, HTTP:GATEWAY_TIMEOUT" logException="false">
 					<set-variable doc:name="SET vAuditFailure" variableName="vAuditFailure" value="TIMEOUT" />
 				</on-error-continue>
-				<on-error-continue doc:name="On Error Continue (audit system unavailable)" type="HTTP:SERVICE_UNAVAILABLE, HTTP:CONNECTIVITY" logException="false">
+				<on-error-continue doc:name="On Error Continue (audit system unavailable)" type="HTTP:INTERNAL_SERVER_ERROR, HTTP:BAD_GATEWAY, HTTP:SERVICE_UNAVAILABLE, HTTP:CONNECTIVITY" logException="false">
 					<set-variable doc:name="SET vAuditFailure" variableName="vAuditFailure" value="UNAVAILABLE" />
 				</on-error-continue>
 			</error-handler>
@@ -98,8 +104,8 @@
 				</http:request>
 				<logger doc:name="INFO: Log audit copy sent" level="INFO" message="#['Audit copy of orderId=' ++ vars.vOrderId ++ ' sent, correlationId=' ++ correlationId]" />
 				<error-handler>
-					<on-error-continue doc:name="On Error Continue (audit copy lost)" type="ANY" logException="false">
-						<logger doc:name="WARN: Log audit copy lost" level="WARN" message="#['Audit copy of orderId=' ++ vars.vOrderId ++ ' lost: ' ++ error.errorType.namespace ++ ':' ++ error.errorType.identifier ++ ', correlationId=' ++ correlationId]" />
+					<on-error-continue doc:name="On Error Continue (audit copy not confirmed)" type="ANY" logException="false">
+						<logger doc:name="WARN: Log audit copy not confirmed" level="WARN" message="#['Audit copy of orderId=' ++ vars.vOrderId ++ ' not confirmed: ' ++ error.errorType.namespace ++ ':' ++ error.errorType.identifier ++ ', correlationId=' ++ correlationId]" />
 					</on-error-continue>
 				</error-handler>
 			</try>

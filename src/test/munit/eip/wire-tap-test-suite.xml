@@ -146,7 +146,7 @@
 		</munit:validation>
 	</munit:test>
 
-	<munit:test name="wt-tap-accepts-the-order-when-audit-is-down-and-logs-the-lost-copy" description="Wire tap, after: with the audit system down the order is accepted (201); the tap's own error handler logs the lost copy with the error type, and the copy is gone">
+	<munit:test name="wt-tap-accepts-the-order-when-audit-is-down-and-logs-the-unconfirmed-copy" description="Wire tap, after: with the audit system down the order is accepted (201); the tap's own error handler logs the unconfirmed copy with the error type; a refused copy is gone">
 		<munit:enable-flow-sources>
 			<munit:enable-flow-source value="order-accept-with-wire-tap" />
 			<munit:enable-flow-source value="audit-receive-order-copy" />
@@ -154,12 +154,12 @@
 			<munit:enable-flow-source value="audit-get-order-copies" />
 		</munit:enable-flow-sources>
 		<munit:behavior>
-			<munit-tools:spy doc:name="Spy on the lost copy log" processor="logger">
+			<munit-tools:spy doc:name="Spy on the unconfirmed copy log" processor="logger">
 				<munit-tools:with-attributes>
-					<munit-tools:with-attribute attributeName="doc:name" whereValue="WARN: Log audit copy lost" />
+					<munit-tools:with-attribute attributeName="doc:name" whereValue="WARN: Log audit copy not confirmed" />
 				</munit-tools:with-attributes>
 				<munit-tools:before-call>
-					<munit-tools:queue doc:name="Queue Lost Copy">
+					<munit-tools:queue doc:name="Queue Unconfirmed Copy">
 						<munit-tools:value><![CDATA[#[output application/java --- { orderId: vars.vOrderId, error: error.errorType.namespace ++ ':' ++ error.errorType.identifier }]]]></munit-tools:value>
 					</munit-tools:queue>
 				</munit-tools:before-call>
@@ -175,7 +175,7 @@
 					<http:success-status-code-validator values="200..599" />
 				</http:response-validator>
 			</http:request>
-			<munit-tools:dequeue doc:name="Dequeue Lost Copy" target="vLost" timeout="10" timeoutUnit="SECONDS" />
+			<munit-tools:dequeue doc:name="Dequeue Unconfirmed Copy" target="vUnconfirmed" timeout="10" timeoutUnit="SECONDS" />
 			<os:contains doc:name="Order accepted?" key="ORD-WT-5" objectStore="eip-wt-orders-store" target="vAccepted" />
 			<http:request doc:name="PUT audit up" config-ref="eip-self-http-request-config" method="PUT" path="/eip/wire-tap/audit/availability">
 				<http:body><![CDATA[#[output application/json --- { available: true }]]]></http:body>
@@ -187,7 +187,7 @@
 			<munit-tools:assert-that doc:name="201" expression="#[vars.vPosted.status]" is="#[MunitTools::equalTo(201)]" />
 			<munit-tools:assert-that doc:name="Accepted" expression="#[vars.vPosted.body.status]" is="#[MunitTools::equalTo('ACCEPTED')]" />
 			<munit-tools:assert-that doc:name="Stored" expression="#[vars.vAccepted]" is="#[MunitTools::equalTo(true)]" />
-			<munit-tools:assert-that doc:name="Lost copy handled" expression="#[vars.vLost]" is="#[MunitTools::equalTo({ orderId: 'ORD-WT-5', error: 'HTTP:SERVICE_UNAVAILABLE' })]" />
+			<munit-tools:assert-that doc:name="Failure handled" expression="#[vars.vUnconfirmed]" is="#[MunitTools::equalTo({ orderId: 'ORD-WT-5', error: 'HTTP:SERVICE_UNAVAILABLE' })]" />
 			<munit-tools:assert-that doc:name="The copy is not sent again" expression="#[sizeOf(vars.vCopies)]" is="#[MunitTools::equalTo(0)]" />
 		</munit:validation>
 	</munit:test>
@@ -223,17 +223,14 @@
 			<http:request doc:name="PUT audit slow" config-ref="eip-self-http-request-config" method="PUT" path="/eip/wire-tap/audit/availability">
 				<http:body><![CDATA[#[output application/json --- { available: true, delayMillis: 3000 }]]]></http:body>
 			</http:request>
-			<set-variable doc:name="SET vStart" variableName="vStart" value="#[now()]" />
 			<http:request doc:name="POST tap" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/orders" target="vPosted" targetValue="#[output application/java --- { status: attributes.statusCode, body: payload }]">
 				<http:body><![CDATA[#[output application/json --- { orderId: 'ORD-WT-7', amount: 100 }]]]></http:body>
 			</http:request>
-			<set-variable doc:name="SET vElapsed" variableName="vElapsed" value="#[(now() - vars.vStart) as Number { unit: 'milliseconds' }]" />
 			<http:request doc:name="GET copies at once" config-ref="eip-self-http-request-config" method="GET" path="/eip/wire-tap/audit/copies" target="vAtOnce" />
 			<flow-ref doc:name="Refer to sf-wt-test-wait-for-one-copy" name="sf-wt-test-wait-for-one-copy" />
 		</munit:execution>
 		<munit:validation>
 			<munit-tools:assert-that doc:name="201" expression="#[vars.vPosted.status]" is="#[MunitTools::equalTo(201)]" />
-			<munit-tools:assert-that doc:name="Not delayed by the audit" expression="#[vars.vElapsed &lt; 2500]" is="#[MunitTools::equalTo(true)]" />
 			<munit-tools:assert-that doc:name="Answered before the copy" expression="#[sizeOf(vars.vAtOnce)]" is="#[MunitTools::equalTo(0)]" />
 			<munit-tools:assert-that doc:name="Copy arrived later" expression="#[vars.vCopies[0].order.orderId]" is="#[MunitTools::equalTo('ORD-WT-7')]" />
 		</munit:validation>
@@ -258,7 +255,7 @@
 					<munit-tools:with-attribute attributeName="doc:name" whereValue="INFO: Log audit copy sent" />
 				</munit-tools:with-attributes>
 				<munit-tools:before-call>
-					<munit-tools:queue doc:name="Queue Branch Message">
+					<munit-tools:queue doc:name="Queue Branch Message" queueName="wt-branch">
 						<munit-tools:value><![CDATA[#[output application/java --- { payload: payload as String, orderId: vars.vOrderId, onlyInTheTap: vars.vOnlyInTheTap }]]]></munit-tools:value>
 					</munit-tools:queue>
 				</munit-tools:before-call>
@@ -268,7 +265,10 @@
 					<munit-tools:with-attribute attributeName="doc:name" whereValue="Record Accepted Order" />
 				</munit-tools:with-attributes>
 				<munit-tools:after-call>
-					<munit-tools:sleep doc:name="Sleep One Second" time="1000" timeUnit="MILLISECONDS" />
+					<munit-tools:dequeue doc:name="Wait For The Branch To Finish" queueName="wt-branch" target="vBranchSeen" timeout="10" timeoutUnit="SECONDS" />
+					<munit-tools:queue doc:name="Queue What The Branch Saw" queueName="wt-branch-seen">
+						<munit-tools:value><![CDATA[#[vars.vBranchSeen]]]></munit-tools:value>
+					</munit-tools:queue>
 				</munit-tools:after-call>
 			</munit-tools:spy>
 		</munit:behavior>
@@ -276,13 +276,163 @@
 			<set-payload doc:name="Set Order" value="#[output application/json --- { orderId: 'ORD-WT-8', amount: 100 }]" />
 			<flow-ref doc:name="Refer to order-accept-with-wire-tap" name="order-accept-with-wire-tap" />
 			<set-variable doc:name="SET vMain" variableName="vMain" value="#[output application/java --- { response: read(write(payload, 'application/json'), 'application/json'), orderId: vars.vOrderId, onlyInTheTap: vars.vOnlyInTheTap }]" />
-			<munit-tools:dequeue doc:name="Dequeue Branch Message" target="vBranch" timeout="10" timeoutUnit="SECONDS" />
+			<munit-tools:dequeue doc:name="Dequeue Branch Message" queueName="wt-branch-seen" target="vBranch" timeout="10" timeoutUnit="SECONDS" />
 		</munit:execution>
 		<munit:validation>
 			<munit-tools:assert-that doc:name="The branch did change its message" expression="#[vars.vBranch]" is="#[MunitTools::equalTo({ payload: 'CHANGED-BY-THE-TAP', orderId: 'CHANGED-BY-THE-TAP', onlyInTheTap: 'yes' })]" />
 			<munit-tools:assert-that doc:name="Main payload unchanged" expression="#[vars.vMain.response]" is="#[MunitTools::equalTo({ orderId: 'ORD-WT-8', status: 'ACCEPTED', order: { orderId: 'ORD-WT-8', amount: 100 } })]" />
 			<munit-tools:assert-that doc:name="Main variable unchanged" expression="#[vars.vMain.orderId]" is="#[MunitTools::equalTo('ORD-WT-8')]" />
 			<munit-tools:assert-that doc:name="Branch variable not visible" expression="#[vars.vMain.onlyInTheTap]" is="#[MunitTools::nullValue()]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="wt-inline-audit-500-is-503" description="Wire tap, before: when the audit system answers 500 the inline write answers 503 and the order is not accepted">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="order-accept-with-inline-audit" />
+		</munit:enable-flow-sources>
+		<munit:behavior>
+			<munit-tools:mock-when doc:name="Audit fails" processor="http:request">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:name" whereValue="POST Audit Copy Inline" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:error typeId="HTTP:INTERNAL_SERVER_ERROR" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+		</munit:behavior>
+		<munit:execution>
+			<http:request doc:name="POST inline" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/inline/orders" target="vPosted" targetValue="#[attributes.statusCode]">
+				<http:body><![CDATA[#[output application/json --- { orderId: 'ORD-WT-500', amount: 100 }]]]></http:body>
+				<http:response-validator>
+					<http:success-status-code-validator values="200..599" />
+				</http:response-validator>
+			</http:request>
+			<os:contains doc:name="Order accepted?" key="ORD-WT-500" objectStore="eip-wt-orders-store" target="vAccepted" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="503" expression="#[vars.vPosted]" is="#[MunitTools::equalTo(503)]" />
+			<munit-tools:assert-that doc:name="Not accepted" expression="#[vars.vAccepted]" is="#[MunitTools::equalTo(false)]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="wt-inline-audit-502-is-503" description="Wire tap, before: when the audit system answers 502 the inline write answers 503 and the order is not accepted">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="order-accept-with-inline-audit" />
+		</munit:enable-flow-sources>
+		<munit:behavior>
+			<munit-tools:mock-when doc:name="Audit fails" processor="http:request">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:name" whereValue="POST Audit Copy Inline" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:error typeId="HTTP:BAD_GATEWAY" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+		</munit:behavior>
+		<munit:execution>
+			<http:request doc:name="POST inline" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/inline/orders" target="vPosted" targetValue="#[attributes.statusCode]">
+				<http:body><![CDATA[#[output application/json --- { orderId: 'ORD-WT-502', amount: 100 }]]]></http:body>
+				<http:response-validator>
+					<http:success-status-code-validator values="200..599" />
+				</http:response-validator>
+			</http:request>
+			<os:contains doc:name="Order accepted?" key="ORD-WT-502" objectStore="eip-wt-orders-store" target="vAccepted" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="503" expression="#[vars.vPosted]" is="#[MunitTools::equalTo(503)]" />
+			<munit-tools:assert-that doc:name="Not accepted" expression="#[vars.vAccepted]" is="#[MunitTools::equalTo(false)]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="wt-inline-audit-504-is-504" description="Wire tap, before: when the audit system answers 504 the inline write answers 504 and the order is not accepted">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="order-accept-with-inline-audit" />
+		</munit:enable-flow-sources>
+		<munit:behavior>
+			<munit-tools:mock-when doc:name="Audit fails" processor="http:request">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:name" whereValue="POST Audit Copy Inline" />
+				</munit-tools:with-attributes>
+				<munit-tools:then-return>
+					<munit-tools:error typeId="HTTP:GATEWAY_TIMEOUT" />
+				</munit-tools:then-return>
+			</munit-tools:mock-when>
+		</munit:behavior>
+		<munit:execution>
+			<http:request doc:name="POST inline" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/inline/orders" target="vPosted" targetValue="#[attributes.statusCode]">
+				<http:body><![CDATA[#[output application/json --- { orderId: 'ORD-WT-504', amount: 100 }]]]></http:body>
+				<http:response-validator>
+					<http:success-status-code-validator values="200..599" />
+				</http:response-validator>
+			</http:request>
+			<os:contains doc:name="Order accepted?" key="ORD-WT-504" objectStore="eip-wt-orders-store" target="vAccepted" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="504" expression="#[vars.vPosted]" is="#[MunitTools::equalTo(504)]" />
+			<munit-tools:assert-that doc:name="Not accepted" expression="#[vars.vAccepted]" is="#[MunitTools::equalTo(false)]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="wt-inline-timed-out-audit-still-records-the-copy-of-an-order-not-accepted" description="Wire tap, before: with the audit system slower than eip.wireTap.auditTimeoutMillis the order gets 504 and is not accepted, yet the audit system records its copy afterwards">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="order-accept-with-inline-audit" />
+			<munit:enable-flow-source value="audit-receive-order-copy" />
+			<munit:enable-flow-source value="audit-set-availability" />
+			<munit:enable-flow-source value="audit-get-order-copies" />
+		</munit:enable-flow-sources>
+		<munit:execution>
+			<http:request doc:name="PUT audit slower than the timeout" config-ref="eip-self-http-request-config" method="PUT" path="/eip/wire-tap/audit/availability">
+				<http:body><![CDATA[#[output application/json --- { available: true, delayMillis: (p('eip.wireTap.auditTimeoutMillis') as Number) + 1500 }]]]></http:body>
+			</http:request>
+			<http:request doc:name="POST inline" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/inline/orders" target="vPosted" targetValue="#[attributes.statusCode]" responseTimeout="20000">
+				<http:body><![CDATA[#[output application/json --- { orderId: 'ORD-WT-SLOW-1', amount: 100 }]]]></http:body>
+				<http:response-validator>
+					<http:success-status-code-validator values="200..599" />
+				</http:response-validator>
+			</http:request>
+			<os:contains doc:name="Order accepted?" key="ORD-WT-SLOW-1" objectStore="eip-wt-orders-store" target="vAccepted" />
+			<flow-ref doc:name="Refer to sf-wt-test-wait-for-one-copy" name="sf-wt-test-wait-for-one-copy" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="504" expression="#[vars.vPosted]" is="#[MunitTools::equalTo(504)]" />
+			<munit-tools:assert-that doc:name="Not accepted" expression="#[vars.vAccepted]" is="#[MunitTools::equalTo(false)]" />
+			<munit-tools:assert-that doc:name="Copy recorded anyway" expression="#[vars.vCopies[0].order.orderId]" is="#[MunitTools::equalTo('ORD-WT-SLOW-1')]" />
+		</munit:validation>
+	</munit:test>
+
+	<munit:test name="wt-tap-timed-out-copy-is-not-confirmed-and-still-arrives" description="Wire tap, after: with the audit system slower than eip.wireTap.auditTimeoutMillis the order is accepted, the tap logs the copy as not confirmed (HTTP:TIMEOUT) and the audit system records it afterwards">
+		<munit:enable-flow-sources>
+			<munit:enable-flow-source value="order-accept-with-wire-tap" />
+			<munit:enable-flow-source value="audit-receive-order-copy" />
+			<munit:enable-flow-source value="audit-set-availability" />
+			<munit:enable-flow-source value="audit-get-order-copies" />
+		</munit:enable-flow-sources>
+		<munit:behavior>
+			<munit-tools:spy doc:name="Spy on the unconfirmed copy log" processor="logger">
+				<munit-tools:with-attributes>
+					<munit-tools:with-attribute attributeName="doc:name" whereValue="WARN: Log audit copy not confirmed" />
+				</munit-tools:with-attributes>
+				<munit-tools:before-call>
+					<munit-tools:queue doc:name="Queue Unconfirmed Copy">
+						<munit-tools:value><![CDATA[#[output application/java --- { orderId: vars.vOrderId, error: error.errorType.namespace ++ ':' ++ error.errorType.identifier }]]]></munit-tools:value>
+					</munit-tools:queue>
+				</munit-tools:before-call>
+			</munit-tools:spy>
+		</munit:behavior>
+		<munit:execution>
+			<http:request doc:name="PUT audit slower than the timeout" config-ref="eip-self-http-request-config" method="PUT" path="/eip/wire-tap/audit/availability">
+				<http:body><![CDATA[#[output application/json --- { available: true, delayMillis: (p('eip.wireTap.auditTimeoutMillis') as Number) + 1500 }]]]></http:body>
+			</http:request>
+			<http:request doc:name="POST tap" config-ref="eip-self-http-request-config" method="POST" path="/eip/wire-tap/orders" target="vPosted" targetValue="#[attributes.statusCode]">
+				<http:body><![CDATA[#[output application/json --- { orderId: 'ORD-WT-SLOW-2', amount: 100 }]]]></http:body>
+			</http:request>
+			<munit-tools:dequeue doc:name="Dequeue Unconfirmed Copy" target="vUnconfirmed" timeout="20" timeoutUnit="SECONDS" />
+			<flow-ref doc:name="Refer to sf-wt-test-wait-for-one-copy" name="sf-wt-test-wait-for-one-copy" />
+		</munit:execution>
+		<munit:validation>
+			<munit-tools:assert-that doc:name="201" expression="#[vars.vPosted]" is="#[MunitTools::equalTo(201)]" />
+			<munit-tools:assert-that doc:name="Not confirmed" expression="#[vars.vUnconfirmed]" is="#[MunitTools::equalTo({ orderId: 'ORD-WT-SLOW-2', error: 'HTTP:TIMEOUT' })]" />
+			<munit-tools:assert-that doc:name="Copy arrived anyway" expression="#[vars.vCopies[0].order.orderId]" is="#[MunitTools::equalTo('ORD-WT-SLOW-2')]" />
 		</munit:validation>
 	</munit:test>
 
@@ -327,9 +477,16 @@
 					<http:success-status-code-validator values="200..599" />
 				</http:response-validator>
 			</http:request>
+			<http:request doc:name="PUT without a boolean available" config-ref="eip-self-http-request-config" method="PUT" path="/eip/wire-tap/audit/availability" target="vNoBoolean" targetValue="#[attributes.statusCode]">
+				<http:body><![CDATA[#[output application/json --- { available: 'no' }]]]></http:body>
+				<http:response-validator>
+					<http:success-status-code-validator values="200..599" />
+				</http:response-validator>
+			</http:request>
 		</munit:execution>
 		<munit:validation>
-			<munit-tools:assert-that doc:name="400" expression="#[vars.vPut]" is="#[MunitTools::equalTo(400)]" />
+			<munit-tools:assert-that doc:name="Delay out of range 400" expression="#[vars.vPut]" is="#[MunitTools::equalTo(400)]" />
+			<munit-tools:assert-that doc:name="Not a boolean 400" expression="#[vars.vNoBoolean]" is="#[MunitTools::equalTo(400)]" />
 		</munit:validation>
 	</munit:test>
 </mule>

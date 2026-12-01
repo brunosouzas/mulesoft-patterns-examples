@@ -399,7 +399,7 @@ Content-Type: application/json
 { "orderId": "ORD-7004", "amount": 80 }
 
 ###
-# The copies received; the one lost while the audit system was off never arrives
+# The copies received; the one refused while the audit system was off never arrives
 GET {{base}}/eip/wire-tap/audit/copies
 
 ###

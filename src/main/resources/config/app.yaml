@@ -82,10 +82,12 @@ eip:
   # File transfer: the directory the billing producer writes to (inbox) and where the consumer moves each file
   # after reading it (processed or error). The inbox must exist when the application starts, so its default is
   # the operating system's temporary directory itself; processed and error are created on the first move. So
-  # the app runs on any machine with no setup; a real integration uses a directory both applications can reach
-  # and that survives a restart. How often the consumer looks for new files.
+  # the app runs on any machine with no setup. Where the temporary directory is shared, none of the three is
+  # private to the application: point all three at private directories outside a demo. A real integration uses
+  # directories both applications can reach and that survive a restart.
   fileTransfer:
     inboxDirectory: "${java.io.tmpdir}"
     processedDirectory: "${java.io.tmpdir}/mulesoft-patterns-examples/billing/processed"
     errorDirectory: "${java.io.tmpdir}/mulesoft-patterns-examples/billing/error"
+    # How often the consumer looks for new files.
     pollFrequencyMillis: "1000"
